@@ -1,6 +1,6 @@
 /**
  * ReciTech Marketplace API
- * Backend compatível com o frontend App(6).js
+ * Backend compatível com o frontend App v4 (oferta de coleta na negociação)
  *
  * Variáveis de ambiente:
  * MONGODB_URI=mongodb://localhost:27017/recitech
@@ -9,6 +9,19 @@
  *
  * Dependências esperadas:
  * express mongoose bcryptjs jsonwebtoken cors dotenv
+ *
+ * ─── Mudanças nesta versão (sincronização com App v4) ──────────────────────
+ *   1. Negotiation ganhou os campos: coletaMode, precoColetaProposto,
+ *      precoColetaAceito, observacaoColeta e statusColeta — espelhando o
+ *      OfertaColetaBox do frontend. O valor da coleta é tratado como um
+ *      componente econômico separado do preço do material (não altera
+ *      precoPorKg nem valorTotal).
+ *   2. POST /marketplace/buy agora aceita coletaMode, precoColetaProposto e
+ *      observacaoColeta, valida e persiste esses campos na negociação.
+ *   3. Nova rota PUT /negociacoes/:id/coleta permite ao vendedor aceitar,
+ *      recusar ou contrapropor o valor da coleta ofertado pelo comprador —
+ *      necessária para que "sujeita ao aceite do vendedor" (texto exibido
+ *      no app) tenha efeito real no backend.
  */
 
 require("dotenv").config();
@@ -67,6 +80,19 @@ const STATUS_NEGOCIACAO = [
   "em_transporte",
   "finalizado",
   "cancelado",
+];
+
+// Espelha o coletaMode do OfertaColetaBox no frontend:
+//   "comprador" -> o próprio comprador retira o material, sem custo adicional
+//   "proposta"  -> o comprador oferece um valor para quem for buscar o material
+const COLETA_MODES = ["comprador", "proposta"];
+
+// Ciclo de vida da oferta de coleta, independente do status da negociação.
+const STATUS_COLETA = [
+  "nao_aplicavel", // coletaMode === "comprador"
+  "coleta_pendente_aceite", // proposta enviada, aguardando o vendedor
+  "coleta_aceita",
+  "coleta_recusada",
 ];
 
 const FORMAS_PAGAMENTO = ["dinheiro", "pix", "escrow"];
@@ -167,6 +193,14 @@ const getBadge = (kg = 0) => {
 const parsePositive = (value) => {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? n : null;
+};
+
+// Usado na oferta de coleta: 0 é um valor válido (ex.: coleta simbólica/gratuita
+// oferecida por quem não é o comprador direto), então não pode usar parsePositive.
+const parseNonNegative = (value) => {
+  if (value === undefined || value === null || value === "") return null;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : null;
 };
 
 const asyncRoute = (handler) => (req, res, next) =>
@@ -300,6 +334,23 @@ const negotiationSchema = new mongoose.Schema(
       type: String,
       enum: STATUS_NEGOCIACAO,
       default: "aguardando_pagamento",
+    },
+
+    // ── Oferta de coleta ──
+    // Componente econômico independente do preço do material (não altera
+    // precoPorKg nem valorTotal). Ver OfertaColetaBox no frontend.
+    coletaMode: {
+      type: String,
+      enum: COLETA_MODES,
+      default: "comprador",
+    },
+    precoColetaProposto: { type: Number, default: null, min: 0 },
+    precoColetaAceito: { type: Number, default: null, min: 0 },
+    observacaoColeta: { type: String, default: "", maxlength: 200 },
+    statusColeta: {
+      type: String,
+      enum: STATUS_COLETA,
+      default: "nao_aplicavel",
     },
 
     avaliado: { type: Boolean, default: false },
@@ -461,7 +512,7 @@ app.get("/", (req, res) => {
   res.json({
     success: true,
     name: "ReciTech Marketplace API",
-    version: "2.0.0",
+    version: "2.1.0",
     status: "online",
   });
 });
@@ -1079,6 +1130,9 @@ app.post(
       quantidade,
       formaPagamento = "dinheiro",
       precoProposto,
+      coletaMode = "comprador",
+      precoColetaProposto,
+      observacaoColeta,
     } = req.body;
 
     if (!isValidObjectId(itemId)) {
@@ -1095,12 +1149,50 @@ app.post(
       });
     }
 
+    if (!COLETA_MODES.includes(coletaMode)) {
+      return res.status(400).json({
+        success: false,
+        error: "Modo de coleta inválido",
+      });
+    }
+
     const qtd = parsePositive(quantidade);
 
     if (!qtd) {
       return res.status(400).json({
         success: false,
         error: "Quantidade inválida",
+      });
+    }
+
+    // Oferta de coleta — validada e persistida como componente econômico
+    // separado do preço do material (não entra em precoPorKg/valorTotal).
+    let precoColetaValidado = null;
+
+    if (coletaMode === "proposta") {
+      precoColetaValidado = parseNonNegative(precoColetaProposto);
+
+      if (precoColetaValidado === null) {
+        return res.status(400).json({
+          success: false,
+          error: "Informe um valor válido para a oferta de coleta",
+        });
+      }
+
+      if (precoColetaValidado > 99999) {
+        return res.status(400).json({
+          success: false,
+          error: "Valor de coleta acima do limite permitido",
+        });
+      }
+    }
+
+    const cleanObservacaoColeta = sanitize(observacaoColeta);
+
+    if (cleanObservacaoColeta.length > 200) {
+      return res.status(400).json({
+        success: false,
+        error: "Observação de coleta muito longa (máx. 200 caracteres)",
       });
     }
 
@@ -1177,6 +1269,12 @@ app.post(
       precoProposto: proposal,
       formaPagamento,
       status: "aguardando_pagamento",
+
+      coletaMode,
+      precoColetaProposto: coletaMode === "proposta" ? precoColetaValidado : null,
+      observacaoColeta: coletaMode === "proposta" ? cleanObservacaoColeta : "",
+      statusColeta:
+        coletaMode === "proposta" ? "coleta_pendente_aceite" : "nao_aplicavel",
     });
 
     const seller = await User.findById(material.userId);
@@ -1224,6 +1322,8 @@ app.get(
       vendedorEmail: item.vendedorEmail,
       compradorEmail: item.compradorEmail,
       avaliado: Boolean(item.avaliado),
+      coletaMode: item.coletaMode || "comprador",
+      statusColeta: item.statusColeta || "nao_aplicavel",
     }));
 
     res.json({
@@ -1324,6 +1424,89 @@ app.put(
         await negotiation.save();
       }
     }
+
+    res.json({
+      success: true,
+      negociacao: negotiation,
+    });
+  })
+);
+
+// Resposta do vendedor à oferta de coleta (aceitar, recusar ou contrapropor).
+// Só existe quando a negociação foi criada com coletaMode === "proposta".
+app.put(
+  "/negociacoes/:id/coleta",
+  auth,
+  asyncRoute(async (req, res) => {
+    const { acao, precoColetaContraproposta } = req.body;
+
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({
+        success: false,
+        error: "Negociação inválida",
+      });
+    }
+
+    if (!["aceitar", "recusar", "contrapropor"].includes(acao)) {
+      return res.status(400).json({
+        success: false,
+        error: "Ação inválida",
+      });
+    }
+
+    const negotiation = await Negotiation.findById(req.params.id);
+
+    if (!negotiation) {
+      return res.status(404).json({
+        success: false,
+        error: "Negociação não encontrada",
+      });
+    }
+
+    if (negotiation.vendedorId.toString() !== req.user._id.toString()) {
+      return res.status(403).json({
+        success: false,
+        error: "Apenas o vendedor pode responder à oferta de coleta",
+      });
+    }
+
+    if (negotiation.coletaMode !== "proposta") {
+      return res.status(400).json({
+        success: false,
+        error: "Esta negociação não possui oferta de coleta",
+      });
+    }
+
+    if (negotiation.statusColeta !== "coleta_pendente_aceite") {
+      return res.status(400).json({
+        success: false,
+        error: "Esta oferta de coleta já foi respondida",
+      });
+    }
+
+    if (acao === "aceitar") {
+      negotiation.statusColeta = "coleta_aceita";
+      negotiation.precoColetaAceito = negotiation.precoColetaProposto;
+    } else if (acao === "recusar") {
+      negotiation.statusColeta = "coleta_recusada";
+    } else {
+      // contrapropor: o vendedor sugere um novo valor; volta a ficar
+      // pendente, agora aguardando o comprador (fluxo simplificado —
+      // o valor é aplicado como novo "proposto" para nova rodada).
+      const contraproposta = parseNonNegative(precoColetaContraproposta);
+
+      if (contraproposta === null) {
+        return res.status(400).json({
+          success: false,
+          error: "Informe um valor válido para a contraproposta",
+        });
+      }
+
+      negotiation.precoColetaProposto = contraproposta;
+      negotiation.statusColeta = "coleta_pendente_aceite";
+    }
+
+    await negotiation.save();
 
     res.json({
       success: true,
